@@ -1750,16 +1750,33 @@ BEFORE is the format it replaced, AFTER the one it set; nil otherwise.")
   (equal tab-bar-format (eval (car (get 'tab-bar-format 'standard-value)) t)))
 
 (defun codetracer-tab-bar-align-right ()
-  "Align the tab bar's items after this one to its right, on a graphical frame.
-That is `tab-bar-format-align-right'.  A text terminal finds the item
-under a click on the tab bar by adding up the lengths of the captions
-before it, and that function's caption is one character displayed as
-many columns, so a click on a control after it reached nothing (and
-padding with real spaces fights the variable `tab-bar-auto-width').  On a text
-terminal the controls therefore follow the tabs, where a click finds
-them."
-  (when (display-graphic-p)
-    (tab-bar-format-align-right)))
+  "Align the tab bar's items after this one to the frame's right edge.
+On a graphical frame that is `tab-bar-format-align-right'.  A text
+terminal finds the item under a click on the tab bar by adding up the
+lengths of the captions before it, and that function's caption is one
+character displayed as many columns, so a click on a control after it
+would reach nothing.  On a text terminal the padding is therefore real
+spaces, as many as the columns the other items leave, so its caption is
+as long as it is wide.  They are counted after the variable
+`tab-bar-auto-width' has resized the tabs: the item's key is
+`align-right', which that resizing leaves out of its sums as it does
+Emacs's own, so the tabs come out as wide here as in the tab bar.  The
+tab bar is built again whenever it is redisplayed, a frame resize
+included, so the controls keep to the right edge."
+  (if (display-graphic-p)
+      (tab-bar-format-align-right)
+    (let* ((tail (memq 'codetracer-tab-bar-align-right tab-bar-format))
+           (items (append (tab-bar-format-list (cl-ldiff tab-bar-format tail))
+                          (tab-bar-format-list (cdr tail))))
+           (items (if tab-bar-auto-width (tab-bar-auto-width items) items))
+           (used (apply #'+ (mapcar (lambda (item)
+                                      (if (and (eq (nth 1 item) 'menu-item)
+                                               (stringp (nth 2 item)))
+                                          (string-width (nth 2 item))
+                                        0))
+                                    items))))
+      `((align-right menu-item ,(make-string (max 1 (- (frame-inner-width) used)) ?\s)
+                     ignore)))))
 
 (defun codetracer--sync-controls ()
   "Take `tab-bar-format' for the controls while sessions are open.

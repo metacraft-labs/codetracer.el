@@ -572,11 +572,72 @@
     (puthash 1 (codetracer--make-session :id 1) codetracer--sessions)
     (codetracer--sync-controls)
     (let ((items (tab-bar-format-list tab-bar-format)))
-      (should-not (assq 'align-right items))
+      (should (assq 'align-right items))
       (dolist (item items)
         (should-not (text-property-not-all 0 (length (nth 2 item)) 'display nil (nth 2 item)))))
     (clrhash codetracer--sessions)
     (codetracer--sync-controls)))
+
+;; On a text terminal the controls end at the frame's last column, as in
+;; Neovim's tab line, and a click there still reaches them; after a resize
+;; they end at the new last column.  The tab bar is built the way redisplay
+;; builds it (`tab-bar-make-keymap-1', with the variable `tab-bar-auto-width'
+;; resizing the tabs), and the click is the event a terminal delivers: a
+;; position with no window and the column it was made at, which
+;; `tab-bar--event-to-item' turns into an item.  Batch Emacs's frame is a
+;; text terminal whose `frame-inner-width' follows `set-frame-size', so the
+;; resize is a real one; nothing is stubbed.
+(defun codetracer-test--tab-bar-columns ()
+  "The tab bar's items as (KEY START END), END exclusive, in columns."
+  (let ((column 0) spans)
+    (dolist (item (tab-bar-make-keymap-1))
+      (when (and (eq (car-safe (cdr-safe item)) 'menu-item) (stringp (nth 2 item)))
+        (push (list (car item) column (+ column (string-width (nth 2 item)))) spans)
+        (setq column (+ column (string-width (nth 2 item))))))
+    (nreverse spans)))
+
+(ert-deftest codetracer-test-tab-bar-controls-at-the-right-edge-on-a-text-terminal ()
+  :tags '(unit)
+  (should-not (display-graphic-p))
+  (let* ((codetracer--sessions (make-hash-table))
+         (codetracer--tab-bar-format-taken nil)
+         (codetracer--tab-bar-format-offered t)
+         (codetracer-controls 'tab-bar)
+         (codetracer-controls-glyphs 'unicode)
+         (tab-bar-auto-width t)
+         (tab-bar-format (copy-sequence
+                          (eval (car (get 'tab-bar-format 'standard-value)) t)))
+         (width (frame-width))
+         (height (frame-height)))
+    (unwind-protect
+        (progn
+          (tab-bar-mode 1)
+          (tab-bar-new-tab)
+          (let ((session (codetracer--make-session
+                          :id 1 :tab (alist-get 'name (tab-bar--current-tab)))))
+            (puthash 1 session codetracer--sessions)
+            (codetracer--on-controls-state `(:session 1 :buttons ,codetracer-test--buttons)))
+          (dolist (columns '(120 200 90))
+            (set-frame-size nil columns 40)
+            (should (= (frame-inner-width) columns))
+            (let* ((spans (codetracer-test--tab-bar-columns))
+                   (next (assq 'codetracer-control-next spans))
+                   (reverse (assq 'codetracer-control-reverse-next spans)))
+              (should next)
+              (should reverse)
+              ;; the last control ends at the frame's last column
+              (should (= (nth 2 reverse) columns))
+              (should (= (nth 2 (car (last spans))) columns))
+              ;; and a click on its glyph finds it, as on Next's
+              (dolist (span (list next reverse))
+                (let ((item (tab-bar--event-to-item
+                             (list nil 'tab-bar (cons (1+ (nth 1 span)) 0) 0))))
+                  (should (eq (car item) (car span))))))))
+      (set-frame-size nil width height)
+      (clrhash codetracer--sessions)
+      (codetracer--sync-controls)
+      (tab-bar-close-other-tabs)
+      (tab-bar-mode -1))))
 
 (ert-deftest codetracer-test-tab-bar-format-taken-and-given-back ()
   "The default `tab-bar-format' gets the controls while sessions are open; a
@@ -1506,8 +1567,8 @@ tab bar's format is given back when the last session closes."
          (let ((next (codetracer-test--tab-bar-item 'codetracer-control-next)))
            (should next)
            (should (string-match-p "↷" (nth 2 next)))
-           ;; right-aligned on a graphical frame; after the tabs on a terminal
-           (should (eq (and (codetracer-test--tab-bar-item 'align-right) t) (display-graphic-p)))
+           ;; right-aligned, on a graphical frame and on a terminal
+           (should (codetracer-test--tab-bar-item 'align-right))
            (let ((tick (codetracer-test--tick session)))
              ;; What `tab-bar-mouse-down-1' does with a click on the item.
              (call-interactively (nth 3 next))
