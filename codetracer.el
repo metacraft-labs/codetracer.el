@@ -2459,7 +2459,15 @@ notification, where a request must not wait)."
                                       (erase-buffer)
                                       (insert (or (plist-get result :text) ""))
                                       (set-buffer-modified-p nil)
-                                      (goto-char (min point (point-max)))))))))
+                                      (goto-char (min point (point-max)))))
+                                  ;; The position usually comes before the
+                                  ;; text: its line was marked in the empty
+                                  ;; buffer, on the first line.  Show it again
+                                  ;; now that the line is there.
+                                  (let ((pos (codetracer-session-position session)))
+                                    (when (and pos (equal (plist-get pos :file) path)
+                                               (eq (codetracer--current-tab-session) session))
+                                      (codetracer--show-position session pos)))))))
           (current-buffer)))))
 
 (defun codetracer--source-buffer (session path)

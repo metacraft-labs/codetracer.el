@@ -160,6 +160,47 @@
         (should (funcall drawn one))
         (should-not (funcall drawn two))))))
 
+;; A source that is not on this disk is shown from the recording: its buffer
+;; is made empty and filled when `source/read' answers.  The position comes
+;; first, so the execution line was marked in the empty buffer -- on its only
+;; line, the first -- and stayed there once the text came: E9's Nim recording
+;; showed its source with the arrow on line 1 instead of 23, whenever the
+;; recorded path was not on the host.  The stand-in is the transport: the
+;; request's callback is kept and answered after the position is shown.
+(ert-deftest codetracer-test-recorded-source-marks-its-stop-after-the-text-arrives ()
+  :tags '(unit)
+  (let* ((codetracer--sessions (make-hash-table))
+         (session (codetracer--make-session :id 9 :title "flow"))
+         (file "/nonexistent-codetracer-el-test/flow_test.nim")
+         (pos `(:session 9 :file ,file :line 3 :column 1))
+         (answer nil))
+    (puthash 9 session codetracer--sessions)
+    (should-not (file-exists-p file))
+    (unwind-protect
+        (cl-letf (((symbol-function 'codetracer--live-p) (lambda () t))
+                  ((symbol-function 'codetracer--current-tab-session) (lambda () session))
+                  ((symbol-function 'codetracer--report-source-viewport) #'ignore)
+                  ((symbol-function 'codetracer--sync-source-keys) #'ignore)
+                  ((symbol-function 'codetracer--render-tests) #'ignore)
+                  ((symbol-function 'jsonrpc-async-request)
+                   (lambda (_conn method _params &rest keys)
+                     (when (eq method :source/read)
+                       (setq answer (plist-get keys :success-fn))))))
+          (setf (codetracer-session-position session) pos)
+          (codetracer--show-position session pos)
+          (should answer)
+          (funcall answer '(:text "line one\nline two\nline three\nline four\n"))
+          (let* ((buffer (get-buffer (format "*codetracer 9: %s*" (file-name-nondirectory file))))
+                 (ov (car (gethash (cons :execution 9) (codetracer-session-decorations session)))))
+            (should (buffer-live-p buffer))
+            (should (overlay-buffer ov))
+            (should (eq (overlay-buffer ov) buffer))
+            (with-current-buffer buffer
+              (should (equal (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))
+                             "line three\n"))
+              (should (= (line-number-at-pos (overlay-start ov)) 3)))))
+      (when-let* ((b (get-buffer "*codetracer 9: flow_test.nim*"))) (kill-buffer b)))))
+
 ;; Recording a test builds and runs it: the request is not waited for, so
 ;; Emacs keeps reading input meanwhile, and the answer is shown when it
 ;; comes.  The stand-in is the transport, jsonrpc's two request calls: a
