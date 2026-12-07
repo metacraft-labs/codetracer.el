@@ -320,7 +320,7 @@ else unstyled."
   ;; The debugger controls (`controls/state' buttons, as plists) and the
   ;; source buffer's keys, (EMACS-KEY . OPERATION) from the `editor' pane's
   ;; keymap.
-  controls source-bindings
+  controls source-bindings collab
   ;; The `source/tests' controls, as lists of plists, by the file's
   ;; `codetracer--test-file-key'.
   (tests (make-hash-table :test #'equal)))
@@ -517,6 +517,7 @@ be a local process's: the home directory is used then."
       ('source/show (codetracer--on-source-show params))
       ('session/opened (codetracer--on-session-opened params))
       ('controls/state (codetracer--on-controls-state params))
+      ('collab/status (codetracer--on-collab-status params))
       ('source/tests (codetracer--on-source-tests params))
       ('trace/settled (codetracer--on-trace-settled params))
       (_ nil))))
@@ -1810,6 +1811,79 @@ to show the debugger controls"))))
     (setf (codetracer-session-controls session) (append (plist-get params :buttons) nil))
     (codetracer--sync-controls)))
 
+(defun codetracer--on-collab-status (params)
+  "Apply a `collab/status' push notification PARAMS to its session."
+  (when-let ((session (codetracer--session (plist-get params :session))))
+    (setf (codetracer-session-collab session) params)
+    (codetracer--sync-controls)
+    (force-mode-line-update t)))
+
+(defun codetracer--collab-badge (session)
+  "Return a compact tab-bar badge item for SESSION's live collab room, or nil."
+  (let ((collab (codetracer-session-collab session)))
+    (when (and collab (eq (plist-get collab :connected) t))
+      (let* ((peers (append (plist-get collab :participants) nil))
+             (count (max 1 (length peers)))
+             (labels '())
+             (_ (dolist (p peers)
+                  (let ((lbl (or (plist-get p :label) (plist-get p :surface) "Peer")))
+                    (unless (member lbl labels)
+                      (push lbl labels)))))
+             (surf (if labels
+                       (format " [%s]" (mapconcat #'identity (nreverse labels) "·"))
+                     ""))
+             (mode (if (eq (plist-get collab :following) :json-false) "Local" "Following"))
+             (text (format " ● Live:%d%s · %s " count surf mode)))
+        `(codetracer-collab-badge
+          menu-item
+          ,(propertize text 'face 'codetracer-control)
+          codetracer-toggle-follow
+          :help "Live collaboration room (click to toggle Follow/Local)")))))
+
+;;;###autoload
+(defun codetracer-join (url &optional trace)
+  "Join a live cross-surface CodeTracer collaboration room at URL.
+When TRACE is given (or when no session is open), opens TRACE first."
+  (interactive
+   (list (read-string "CodeTracer room URL (ws:// or http://): ")
+         (unless (codetracer--current-tab-session)
+           (read-directory-name "CodeTracer trace directory: "))))
+  (when (and trace (not (string-empty-p trace)))
+    (codetracer-open trace))
+  (let ((session (codetracer--current-tab-session)))
+    (unless session
+      (user-error "CodeTracer: no active session; open a trace first"))
+    (let ((res (codetracer--request
+                'session/collab-join
+                (list :session (codetracer-session-id session)
+                      :url url
+                      :surface "emacs"
+                      :name "Emacs"))))
+      (setf (codetracer-session-collab session) res)
+      (codetracer--sync-controls)
+      (force-mode-line-update t)
+      (message "CodeTracer: %s" (or (plist-get res :summary) "joined collaboration room"))
+      res)))
+
+;;;###autoload
+(defun codetracer-toggle-follow (&optional following)
+  "Toggle (or set) Follow mode in the current collaboration room.
+When FOLLOWING is non-nil or `:json-false', sets it explicitly."
+  (interactive)
+  (let ((session (codetracer--current-tab-session)))
+    (unless session
+      (user-error "CodeTracer: no active session"))
+    (let* ((params (list :session (codetracer-session-id session)))
+           (params (if (not (null following))
+                       (append params (list :following following))
+                     params))
+           (res (codetracer--request 'session/collab-follow params)))
+      (setf (codetracer-session-collab session) res)
+      (codetracer--sync-controls)
+      (force-mode-line-update t)
+      (message "CodeTracer: %s" (or (plist-get res :summary) "follow updated"))
+      res)))
+
 (defun codetracer--control-glyph (button)
   "Return BUTTON's glyph, the one `codetracer-controls-glyphs' names."
   (let ((glyph (plist-get (plist-get button :glyphs)
@@ -1838,16 +1912,19 @@ Put this function in `tab-bar-format', after
 `tab-bar-format-align-right', when you keep a format of your own
 \(see `codetracer-controls')."
   (when-let ((session (codetracer--current-tab-session)))
-    (mapcar (lambda (button)
-              (let ((enabled (codetracer--control-enabled-p button)))
-                `(,(intern (format "codetracer-control-%s" (plist-get button :id)))
-                  menu-item
-                  ,(propertize (format " %s " (codetracer--control-glyph button))
-                               'face (if enabled 'codetracer-control
-                                       'codetracer-control-disabled))
-                  ,(if enabled (codetracer--control-command session button) #'ignore)
-                  :help ,(or (plist-get button :tooltip) (plist-get button :label)))))
-            (codetracer-session-controls session))))
+    (let ((badge (codetracer--collab-badge session))
+          (btns
+           (mapcar (lambda (button)
+                     (let ((enabled (codetracer--control-enabled-p button)))
+                       `(,(intern (format "codetracer-control-%s" (plist-get button :id)))
+                         menu-item
+                         ,(propertize (format " %s " (codetracer--control-glyph button))
+                                      'face (if enabled 'codetracer-control
+                                              'codetracer-control-disabled))
+                         ,(if enabled (codetracer--control-command session button) #'ignore)
+                         :help ,(or (plist-get button :tooltip) (plist-get button :label)))))
+                   (codetracer-session-controls session))))
+      (if badge (cons badge btns) btns))))
 
 ;;;; Debugger keys in source buffers
 
