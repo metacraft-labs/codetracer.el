@@ -75,6 +75,7 @@
 (require 'subr-x)
 (require 'dired)
 (require 'filenotify)
+(require 'codetracer-graphics)
 
 (defvar desktop-save-buffer)
 (defvar desktop-buffer-mode-handlers)
@@ -128,7 +129,9 @@ Nil means all it can draw: text, and images when `display-images-p'."
 (defun codetracer--media ()
   "The media to declare at `initialize'."
   (or codetracer-media
-      (if (display-images-p) '("text" "image") '("text"))))
+      (if (or (display-images-p) (codetracer-graphics-available-p))
+          '("text" "image")
+        '("text"))))
 
 (defcustom codetracer-controls 'tab-bar
   "Where the debugger controls are drawn while a session's tab is current.
@@ -1443,6 +1446,22 @@ replaces it; otherwise each row replaces the line it indexes."
                                              :frame (plist-get spec :frame)
                                              :frameCount (plist-get spec :frameCount))))
         (codetracer--insert-image)
+        (when-let ((spec (plist-get params :image)))
+          (when (and (not (display-images-p))
+                     (codetracer-graphics-available-p)
+                     (equal (plist-get spec :encoding) "base64")
+                     (plist-get spec :data))
+            (codetracer-graphics-insert-nested
+             (current-buffer)
+             (list :id "pane-image"
+                   :line (max 1 (count-lines (point-min) (point-max)))
+                   :height-rows (max 4 (- (or height 12) (max 1 (count-lines (point-min) (point-max)))))
+                   :png-base64 (plist-get spec :data)
+                   :alt-text "[frame]"))))
+        (when (plist-member params :graphics)
+          (codetracer-graphics-sync-nested
+           (current-buffer)
+           (append (plist-get params :graphics) nil)))
         (goto-char (point-min))
         (forward-line (1- line))
         (move-to-column column)))))

@@ -62,7 +62,7 @@ emacs := "emacs --batch -Q -L . -L test"
 
 # Byte-compile the package; a warning is an error.
 build:
-    {{emacs}} --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile codetracer.el
+    {{emacs}} --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile codetracer-graphics.el codetracer.el
 
 # The suites that need no pane server, after a clean compile.
 test: build test-unit

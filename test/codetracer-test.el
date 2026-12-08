@@ -2507,5 +2507,7 @@ menu offers the command."
                          (or (codetracer-test--pane-text session "macroExpansion") "")))
        30 "the pane with no expansion open"))))
 
+(require 'codetracer-graphics-test)
+
 (provide 'codetracer-test)
 ;;; codetracer-test.el ends here
