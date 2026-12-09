@@ -344,7 +344,7 @@ clipping across nested tmux sessions."
           (push (format "#%d;2;%d;%d;%d" cid (* qr 20) (* qg 20) (* qb 20)) pal-defs))
         (aset indexed i cid)))
     (let ((out (list (apply #'concat (nreverse pal-defs))
-                     (format "\ePq\"1;1;%d;%d" w h)))
+                     (format "\eP9;0q\"1;1;%d;%d" w h)))
           (band-y 0))
       (while (< band-y h)
         (let ((max-dy (min 5 (- h 1 band-y)))
@@ -1252,15 +1252,34 @@ When FORCE is non-nil, re-render the underlying source image."
           (unless (eq backend 'kitty)
             (codetracer-graphics--panel-clear-kitty st))
           (let ((inhibit-read-only t)
-                (res (codetracer-graphics-emit
-                      backend (plist-get st :rendered)
-                      :cols cols :rows rows
-                      :scroll-px (plist-get clip :scroll-px)
-                      :view-h view-h
-                      :screen-row (1+ win-top)
-                      :screen-col (1+ win-left)
-                      :kitty-id (plist-get st :kitty-id)
-                      :cell-px-w cell-w :cell-px-h cell-h)))
+                (defer-term (and (not noninteractive)
+                                 (null codetracer-graphics-writer)
+                                 (memq backend '(sixel kitty iterm2))))
+                (deferred-esc nil)
+                (res nil))
+            (if defer-term
+                ;; Capture escape without writing yet so Emacs finishes buffer
+                ;; & mode-line redisplay first and cannot wipe the terminal image.
+                (let ((codetracer-graphics-writer
+                       (lambda (bytes) (setq deferred-esc bytes))))
+                  (setq res (codetracer-graphics-emit
+                             backend (plist-get st :rendered)
+                             :cols cols :rows rows
+                             :scroll-px (plist-get clip :scroll-px)
+                             :view-h view-h
+                             :screen-row (1+ win-top)
+                             :screen-col (1+ win-left)
+                             :kitty-id (plist-get st :kitty-id)
+                             :cell-px-w cell-w :cell-px-h cell-h)))
+              (setq res (codetracer-graphics-emit
+                         backend (plist-get st :rendered)
+                         :cols cols :rows rows
+                         :scroll-px (plist-get clip :scroll-px)
+                         :view-h view-h
+                         :screen-row (1+ win-top)
+                         :screen-col (1+ win-left)
+                         :kitty-id (plist-get st :kitty-id)
+                         :cell-px-w cell-w :cell-px-h cell-h)))
             (erase-buffer)
             (pcase backend
               ('gui
@@ -1276,6 +1295,12 @@ When FORCE is non-nil, re-render the underlying source image."
               (plist-put st :kitty-id (plist-get res :kitty-id)))
             (plist-put st :last-result res)
             (force-mode-line-update)
+            (when (and defer-term deferred-esc)
+              (redisplay t)
+              (let ((esc deferred-esc))
+                (run-with-timer 0.03 nil
+                                (lambda ()
+                                  (codetracer-graphics-write-escape esc)))))
             res))))))
 
 (defun codetracer-graphics-scroll-down (&optional pixels)

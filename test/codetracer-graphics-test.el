@@ -58,7 +58,7 @@
          (png (codetracer-graphics-encode-png grid)))
     ;; 1. Raw unwrapped Sixel (NO DCS tmux passthrough wrapper for tmux 3.8).
     (let ((sixel (codetracer-graphics-encode-sixel grid)))
-      (should (string-prefix-p "\ePq" sixel))
+      (should (string-prefix-p "\eP9;0q" sixel))
       (should (string-suffix-p "\e\\" sixel))
       (should-not (string-match-p "\ePtmux;" sixel))
       (should (string-match-p "\"1;1;24;18" sixel))
@@ -207,7 +207,7 @@
           (should (eq (plist-get codetracer-graphics--panel-state :theme) 'dark))
           (should (eq (plist-get codetracer-graphics--panel-state :view) 'tall))
           (let ((first-out (apply #'concat (nreverse emitted))))
-            (should (string-match-p "\ePq" first-out))
+            (should (string-match-p "\eP9;0q" first-out))
             (should-not (string-match-p "\ePtmux;" first-out)))
           (should (string-match-p "0%%" (cadr mode-line-format)))
           ;; Scroll down, bottom, top.
