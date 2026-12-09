@@ -257,5 +257,186 @@
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+(ert-deftest codetracer-graphics-test-retina-hidpi-scaling ()
+  "Retina HiDPI cell-size detection halves Sixel while preserving Kitty/iTerm2."
+  :tags '(unit)
+  (should (equal (codetracer-graphics-parse-tmux-cell-size "14 34\n") '(14 . 34)))
+  (let ((sixel (codetracer-graphics-detect-cell-size 'sixel :tmux-output "14 34\n"))
+        (kitty (codetracer-graphics-detect-cell-size 'kitty :tmux-output "14 34\n"))
+        (iterm (codetracer-graphics-detect-cell-size 'iterm2 :tmux-output "14 34\n"))
+        (std (codetracer-graphics-scale-cell-size 9 18 'sixel))
+        (guarded (codetracer-graphics-scale-cell-size 14 99 'sixel)))
+    (should (= (plist-get sixel :hidpi) 2))
+    (should (= (plist-get sixel :cell-w) 7))
+    (should (= (plist-get sixel :cell-h) 17))
+    (should (eq (plist-get sixel :source) 'tmux))
+    (should (= (plist-get kitty :cell-w) 14))
+    (should (= (plist-get kitty :cell-h) 34))
+    (should (= (plist-get iterm :cell-w) 14))
+    (should (= (plist-get iterm :cell-h) 34))
+    (should (= (plist-get std :hidpi) 1))
+    (should (= (plist-get std :cell-w) 9))
+    (should (= (plist-get std :cell-h) 18))
+    (should (= (plist-get guarded :hidpi) 2))
+    (should (and (>= (plist-get guarded :cell-h) 12)
+                 (<= (plist-get guarded :cell-h) 20)))))
+
+(ert-deftest codetracer-graphics-test-paint-timer-dedup ()
+  "Scheduling a new deferred paint cancels any pending `:paint-timer'."
+  :tags '(unit)
+  (let* ((emitted nil)
+         (codetracer-graphics-writer (lambda (bytes) (push bytes emitted)))
+         (st (list :paint-timer nil))
+         (t1 (codetracer-graphics--schedule-panel-paint st "FRAME-1" 0.05))
+         (t2 (codetracer-graphics--schedule-panel-paint st "FRAME-2" 0.02)))
+    (unwind-protect
+        (progn
+          (should (timerp t1))
+          (should (timerp t2))
+          (should (eq (plist-get st :paint-timer) t2))
+          (should-not (memq t1 timer-list))
+          (should (memq t2 timer-list))
+          (sleep-for 0.08)
+          (should (equal emitted '("FRAME-2")))
+          (should-not (plist-get st :paint-timer)))
+      (codetracer-graphics--panel-clear-timers st))))
+
+(ert-deftest codetracer-graphics-test-sync-output-framing ()
+  "DEC Synchronized Output wraps terminal escapes by default and is configurable."
+  :tags '(unit)
+  (should (eq codetracer-graphics-sync-output t))
+  (let ((framed (codetracer-graphics-place-escape 3 5 "PAYLOAD")))
+    (should (string-prefix-p "\e[?2026h" framed))
+    (should (string-suffix-p "\e[?2026l" framed))
+    (should (string-match-p (regexp-quote "\e[s\e[3;5HPAYLOAD\e[u") framed))
+    (should (equal (codetracer-graphics-wrap-sync-output framed) framed)))
+  (let ((plain (codetracer-graphics-place-escape 3 5 "PAYLOAD" nil)))
+    (should-not (string-match-p "\e\\[\\?2026h" plain))
+    (should (equal plain "\e[s\e[3;5HPAYLOAD\e[u")))
+  (let ((codetracer-graphics-sync-output nil))
+    (should-not (string-match-p "\e\\[\\?2026h"
+                                (codetracer-graphics-place-escape 2 4 "DATA")))))
+
+(ert-deftest codetracer-graphics-test-inline-partial-clipping ()
+  "Inline overlay clipping crops partially scrolled-off top and bottom blocks."
+  :tags '(unit)
+  (let ((buf (generate-new-buffer " *ct-inline-clip-test*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (dotimes (i 20)
+            (insert (format "line %02d\n" (1+ i))))
+          (let* ((win (split-window (selected-window) 10))
+                 (anchor-pos (codetracer-graphics--line-end-pos 5))
+                 (next-pos (save-excursion
+                             (goto-char anchor-pos)
+                             (forward-line 1)
+                             (point))))
+            (unwind-protect
+                (progn
+                  (set-window-buffer win buf)
+                  (let* ((edges (window-edges win))
+                         (win-top (nth 1 edges))
+                         (body-h (window-body-height win))
+                         ;; Synthetic posn list matching Emacs `posn-at-point' layout.
+                         (make-posn (lambda (row)
+                                      (list win 1 (cons 0 row) 0 nil 0 (cons 0 row))))
+                         ;; Case 1: anchor scrolled ABOVE top; next line at rel row 2 -> 2 of 5 rows visible!
+                         (top-clip (codetracer-graphics-compute-inline-clip
+                                    win buf anchor-pos 5
+                                    :backend 'sixel :cell-px-w 14 :cell-px-h 34
+                                    :posn-fn (lambda (pos _w)
+                                               (cond
+                                                ((= pos anchor-pos) nil)
+                                                ((= pos next-pos) (funcall make-posn 2))
+                                                (t nil)))))
+                         ;; Case 2: anchor near bottom (rel row body-h - 3); next line off-bottom -> 2 of 5 rows fit!
+                         (bot-clip (codetracer-graphics-compute-inline-clip
+                                    win buf anchor-pos 5
+                                    :backend 'sixel :cell-px-w 14 :cell-px-h 34
+                                    :posn-fn (lambda (pos _w)
+                                               (cond
+                                                ((= pos anchor-pos) (funcall make-posn (- body-h 3)))
+                                                ((= pos next-pos) nil)
+                                                (t nil))))))
+                    (should top-clip)
+                    (should (= (plist-get top-clip :crop-top-rows) 3))
+                    (should (= (plist-get top-clip :vis-rows) 2))
+                    (should (= (plist-get top-clip :crop-bottom-rows) 0))
+                    (should (= (plist-get top-clip :cell-w) 7))
+                    (should (= (plist-get top-clip :cell-h) 17))
+                    (should (= (plist-get top-clip :crop-top-px) (* 3 17)))
+                    (should (= (plist-get top-clip :crop-h-px) (* 2 17)))
+                    (should (= (plist-get top-clip :screen-row) (1+ win-top)))
+
+                    (should bot-clip)
+                    (should (= (plist-get bot-clip :crop-top-rows) 0))
+                    (should (= (plist-get bot-clip :vis-rows) 2))
+                    (should (= (plist-get bot-clip :crop-bottom-rows) 3))
+                    (should (= (plist-get bot-clip :crop-h-px) (* 2 17)))))
+              (when (window-live-p win)
+                (delete-window win)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest codetracer-graphics-test-debounced-resize-and-native-host ()
+  "Debounced resize coalesces bursts and native frame host pipes async frames."
+  :tags '(unit)
+  ;; 1. Verify debounced resize timer replaces earlier pending timer cleanly.
+  (let* ((emitted nil)
+         (codetracer-graphics-writer (lambda (bytes) (push bytes emitted)))
+         (buf (codetracer-graphics-panel 'tall :backend 'sixel :use-renderer nil)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((r1 (codetracer-graphics--schedule-panel-resize buf 0.07))
+                (r2 (codetracer-graphics--schedule-panel-resize buf 0.07)))
+            (should-not (memq r1 timer-list))
+            (should (memq r2 timer-list))
+            (should (eq (plist-get codetracer-graphics--panel-state :resize-timer) r2))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf))))
+  ;; 2. Verify persistent native frame host over async make-process pipe.
+  (let* ((emitted nil)
+         (received nil)
+         (codetracer-graphics-writer (lambda (bytes) (push bytes emitted)))
+         (mock (make-temp-file "ct-el-host-" nil ".py")))
+    (unwind-protect
+        (progn
+          (with-temp-file mock
+            (insert "import base64, sys\n"
+                    "for line in sys.stdin:\n"
+                    "    s = line.strip()\n"
+                    "    if s == 'QUIT':\n"
+                    "        break\n"
+                    "    parts = s.split()\n"
+                    "    if len(parts) >= 13 and parts[0] == 'RENDER':\n"
+                    "        bid, kind, row, col, sync = parts[1], parts[2], parts[10], parts[11], parts[12]\n"
+                    "        pre = '\\x1b[?2026h' if sync == '1' else ''\n"
+                    "        post = '\\x1b[?2026l' if sync == '1' else ''\n"
+                    "        payload = f'{pre}\\x1b[s\\x1b[{row};{col}H\\x1bP9;0qELHOST:{kind}\\x1b\\\\\\x1b[u{post}'\n"
+                    "        b64 = base64.b64encode(payload.encode()).decode()\n"
+                    "        sys.stdout.write(f'OK {bid} 310 {len(payload)} {b64}\\n')\n"
+                    "        sys.stdout.flush()\n"))
+          (should (codetracer-graphics-render-via-host
+                   :command (list "python3" mock)
+                   :id "e1" :kind "tearwave" :tick 3
+                   :px-w 280 :px-h 85 :crop-top-px 0 :crop-h-px 85
+                   :backend 'sixel :screen-row 5 :screen-col 8 :sync-output t
+                   :on-frame (lambda (info) (setq received info))))
+          (let ((deadline (+ (float-time) 2.0)))
+            (while (and (null received) (< (float-time) deadline))
+              (accept-process-output codetracer-graphics--host-proc 0.05)))
+          (should received)
+          (should (equal (plist-get received :id) "e1"))
+          (should (= (plist-get received :enc-us) 310))
+          (let ((out (apply #'concat (nreverse emitted))))
+            (should (string-match-p "\e\\[\\?2026h" out))
+            (should (string-match-p "ELHOST:tearwave" out)))
+          (should (plist-get (codetracer-graphics-host-status) :running))
+          (codetracer-graphics-host-stop)
+          (should-not (plist-get (codetracer-graphics-host-status) :running)))
+      (codetracer-graphics-host-stop)
+      (when (file-exists-p mock)
+        (ignore-errors (delete-file mock))))))
+
 (provide 'codetracer-graphics-test)
 ;;; codetracer-graphics-test.el ends here

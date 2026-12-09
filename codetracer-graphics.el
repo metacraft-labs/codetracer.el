@@ -67,6 +67,24 @@ paths, and the variable `exec-path'."
   :type '(choice (const :tag "Auto-detect" nil)
                  (file :tag "Renderer executable")))
 
+(defcustom codetracer-graphics-sync-output t
+  "When non-nil, wrap terminal graphics writes in DEC Synchronized Output.
+Uses `CSI ? 2026 h' before and `CSI ? 2026 l' after escape sequences so
+capable terminals paint each graphic frame atomically without tearing."
+  :type 'boolean)
+
+(defcustom codetracer-graphics-resize-debounce 0.07
+  "Debounce interval in seconds before repainting after window resize."
+  :type 'number)
+
+(defcustom codetracer-graphics-host-command nil
+  "Optional persistent native frame host command (e.g. `ct-gfx-host').
+May be an executable path string or a list of command arguments, or nil to
+check `CODETRACER_GRAPHICS_HOST' and fall back to built-in Elisp encoders."
+  :type '(choice (const :tag "Disabled / auto-env" nil)
+                 (file :tag "Host executable")
+                 (repeat :tag "Command and arguments" string)))
+
 (defconst codetracer-graphics-default-demo "/tmp/ct-demos/tall-graphical-demo.html"
   "Default tall graphical demo HTML file when present on disk.")
 
@@ -75,6 +93,21 @@ paths, and the variable `exec-path'."
 
 (defconst codetracer-graphics-terminal-backends '(sixel kitty iterm2 octant)
   "Terminal graphics backends cycled in `codetracer-graphics-mode'.")
+
+(defconst codetracer-graphics--default-cell-w 8
+  "Fallback terminal cell width in pixels.")
+
+(defconst codetracer-graphics--default-cell-h 16
+  "Fallback terminal cell height in pixels.")
+
+(defconst codetracer-graphics--hidpi-threshold 26
+  "Physical cell height threshold at or above which Retina 2x scaling applies.")
+
+(defconst codetracer-graphics--sync-begin "\e[?2026h"
+  "DEC Synchronized Output begin escape sequence.")
+
+(defconst codetracer-graphics--sync-end "\e[?2026l"
+  "DEC Synchronized Output end escape sequence.")
 
 (defvar codetracer-graphics-writer nil
   "Function called with raw escape byte strings to emit terminal graphics.
@@ -91,8 +124,41 @@ sequences headlessly.")
 (defvar codetracer-graphics--crc-table nil
   "Precomputed 256-entry IEEE CRC-32 lookup table.")
 
+(defvar codetracer-graphics--raw-cell-size nil
+  "Cached raw cell pixel size plist `(:w W :h H :source SRC)'.")
+
+(defvar codetracer-graphics--host-proc nil
+  "Live async process for the persistent native frame host, or nil.")
+
+(defvar codetracer-graphics--host-cmd nil
+  "Command list currently running in `codetracer-graphics--host-proc'.")
+
+(defvar codetracer-graphics--host-stdout-buf ""
+  "Buffered partial stdout line received from the native frame host.")
+
+(defvar codetracer-graphics--host-pending 0
+  "Number of in-flight requests sent to the native frame host.")
+
+(defvar codetracer-graphics--host-enc-us 0
+  "Last reported native frame host encode duration in microseconds.")
+
+(defvar codetracer-graphics--host-bytes 0
+  "Last reported native frame host payload byte length.")
+
+(defvar codetracer-graphics--host-frames 0
+  "Total frames decoded from the persistent native frame host.")
+
+(defvar codetracer-graphics--host-start-time (float-time)
+  "Epoch timestamp used to compute phase milliseconds for host requests.")
+
+(defvar codetracer-graphics--host-callbacks (make-hash-table :test #'equal)
+  "Map from pending frame IDs to per-request completion callbacks.")
+
 (defvar-local codetracer-graphics--nested nil
   "Hash table mapping nested graphic IDs to their overlay records.")
+
+(defvar-local codetracer-graphics--resize-timer nil
+  "Debounced resize timer for nested graphics in the current buffer.")
 
 (defvar-local codetracer-graphics--panel-state nil
   "Plist storing state for an active `codetracer-graphics-mode' buffer.")
@@ -560,12 +626,129 @@ When ENV is non-nil, auto-detection inspects ENV directly."
              bytes)
     t))
 
-(defun codetracer-graphics-place-escape (screen-row screen-col payload)
-  "Wrap PAYLOAD with cursor save, 1-based SCREEN-ROW and SCREEN-COL CUP, restore."
-  (format "\e[s\e[%d;%dH%s\e[u"
-          (max 1 (truncate (or screen-row 1)))
-          (max 1 (truncate (or screen-col 1)))
-          payload))
+(defun codetracer-graphics-parse-tmux-cell-size (output)
+  "Parse `\"WIDTH HEIGHT\"' cell pixel dimensions from tmux OUTPUT.
+Returns a cons cell (WIDTH . HEIGHT), or nil when OUTPUT cannot be parsed."
+  (when (and (stringp output)
+             (string-match "\\([0-9]+\\)[ \t]+\\([0-9]+\\)" output))
+    (let ((cw (string-to-number (match-string 1 output)))
+          (ch (string-to-number (match-string 2 output))))
+      (when (and (> cw 0) (> ch 0))
+        (cons cw ch)))))
+
+(defun codetracer-graphics-scale-cell-size (raw-w raw-h backend)
+  "Scale raw terminal cell pixel dimensions RAW-W by RAW-H for BACKEND.
+When RAW-H is at least `codetracer-graphics--hidpi-threshold' (Retina 2x),
+Sixel automatically scales down by 2 to logical points while Kitty and
+iTerm2 preserve full native pixel resolution.  Returns a plist with
+`:cell-w', `:cell-h', `:raw-w', `:raw-h', and `:hidpi'."
+  (let* ((rw (if (and (numberp raw-w) (> raw-w 0))
+                 (truncate raw-w)
+               codetracer-graphics--default-cell-w))
+         (rh (if (and (numberp raw-h) (> raw-h 0))
+                 (truncate raw-h)
+               codetracer-graphics--default-cell-h)))
+    ;; Guard against stale SSH TIOCGWINSZ ypixel heights after window shrink.
+    (when (> rh (* rw 3))
+      (setq rh (/ (* rw 24) 10)))
+    (let* ((hidpi (if (>= rh codetracer-graphics--hidpi-threshold) 2 1))
+           (cw (if (and (eq backend 'sixel) (= hidpi 2))
+                   (max 6 (/ (1+ rw) 2))
+                 rw))
+           (ch (if (and (eq backend 'sixel) (= hidpi 2))
+                   (max 12 (/ (1+ rh) 2))
+                 rh)))
+      (list :cell-w cw :cell-h ch :raw-w rw :raw-h rh :hidpi hidpi))))
+
+(cl-defun codetracer-graphics-detect-raw-cell-size
+    (&key refresh raw-w raw-h tmux-output probe force-probe)
+  "Detect raw physical terminal cell pixel dimensions.
+Optional keys RAW-W and RAW-H supply explicit dimensions, TMUX-OUTPUT
+parses a captured tmux query string, PROBE invokes a zero-arg function
+returning (W . H), REFRESH invalidates the cached probe, and FORCE-PROBE
+queries the environment even in batch mode.  Returns a plist with `:w',
+`:h', and `:source'."
+  (cond
+   ((and raw-w raw-h)
+    (list :w raw-w :h raw-h :source 'explicit))
+   (tmux-output
+    (if-let ((pair (codetracer-graphics-parse-tmux-cell-size tmux-output)))
+        (list :w (car pair) :h (cdr pair) :source 'tmux)
+      (list :w codetracer-graphics--default-cell-w
+            :h codetracer-graphics--default-cell-h
+            :source 'default)))
+   ((functionp probe)
+    (let ((pair (funcall probe)))
+      (if (and (consp pair) (> (car pair) 0) (> (cdr pair) 0))
+          (list :w (car pair) :h (cdr pair) :source 'probe)
+        (list :w codetracer-graphics--default-cell-w
+              :h codetracer-graphics--default-cell-h
+              :source 'default))))
+   ((and codetracer-graphics--raw-cell-size (not refresh))
+    codetracer-graphics--raw-cell-size)
+   ((or force-probe (not noninteractive))
+    (let ((detected nil))
+      (when (and (getenv "TMUX") (not (string-empty-p (getenv "TMUX"))))
+        (let* ((out (string-trim
+                     (shell-command-to-string
+                      "tmux display-message -p '#{client_cell_width} #{client_cell_height}' 2>/dev/null")))
+               (pair (codetracer-graphics-parse-tmux-cell-size out)))
+          (when pair
+            (setq detected (list :w (car pair) :h (cdr pair) :source 'tmux)))))
+      (when (and (null detected) (display-graphic-p))
+        (let ((cw (frame-char-width))
+              (ch (frame-char-height)))
+          (when (and (> cw 0) (> ch 0))
+            (setq detected (list :w cw :h ch :source 'frame)))))
+      (when detected
+        (setq codetracer-graphics--raw-cell-size detected))
+      (or detected
+          (list :w codetracer-graphics--default-cell-w
+                :h codetracer-graphics--default-cell-h
+                :source 'default))))
+   (t
+    (list :w codetracer-graphics--default-cell-w
+          :h codetracer-graphics--default-cell-h
+          :source 'default))))
+
+(cl-defun codetracer-graphics-detect-cell-size
+    (backend &key refresh raw-w raw-h tmux-output probe force-probe)
+  "Detect backend-appropriate cell pixel dimensions for BACKEND.
+Forwards REFRESH, RAW-W, RAW-H, TMUX-OUTPUT, PROBE, and FORCE-PROBE to
+`codetracer-graphics-detect-raw-cell-size' and applies Retina scaling via
+`codetracer-graphics-scale-cell-size'."
+  (let* ((raw (codetracer-graphics-detect-raw-cell-size
+               :refresh refresh :raw-w raw-w :raw-h raw-h
+               :tmux-output tmux-output :probe probe :force-probe force-probe))
+         (scaled (codetracer-graphics-scale-cell-size
+                  (plist-get raw :w) (plist-get raw :h) backend)))
+    (append scaled (list :source (plist-get raw :source)))))
+
+(cl-defun codetracer-graphics-wrap-sync-output
+    (bytes &optional (sync-output codetracer-graphics-sync-output))
+  "Wrap BYTES in DEC Synchronized Output markers when SYNC-OUTPUT is non-nil.
+Avoids double-wrapping strings that already carry the `?2026' markers."
+  (cond
+   ((or (not (stringp bytes)) (string-empty-p bytes)) bytes)
+   ((not sync-output) bytes)
+   ((and (string-prefix-p codetracer-graphics--sync-begin bytes)
+         (string-suffix-p codetracer-graphics--sync-end bytes))
+    bytes)
+   (t (concat codetracer-graphics--sync-begin
+              bytes
+              codetracer-graphics--sync-end))))
+
+(cl-defun codetracer-graphics-place-escape
+    (screen-row screen-col payload &optional (sync-output codetracer-graphics-sync-output))
+  "Wrap PAYLOAD with cursor save, 1-based SCREEN-ROW and SCREEN-COL CUP, restore.
+When SYNC-OUTPUT is non-nil (default `codetracer-graphics-sync-output'),
+wraps the sequence in DEC Synchronized Output (`CSI ? 2026 h/l')."
+  (codetracer-graphics-wrap-sync-output
+   (format "\e[s\e[%d;%dH%s\e[u"
+           (max 1 (truncate (or screen-row 1)))
+           (max 1 (truncate (or screen-col 1)))
+           payload)
+   sync-output))
 
 ;;;; Shared renderer bridge (`ct-md-tui` / `ct-rich-render` + Python stdlib crop)
 
@@ -849,47 +1032,196 @@ Scales output to TARGET-W by TARGET-H."
 
 (cl-defun codetracer-graphics-emit
     (backend rendered &key (cols 40) (rows 10) (scroll-px 0) view-h
-             (screen-row 1) (screen-col 1) kitty-id (cell-px-w 8) (cell-px-h 16))
+             (screen-row 1) (screen-col 1) kitty-id cell-px-w cell-px-h
+             already-scaled (sync-output codetracer-graphics-sync-output))
   "Emit RENDERED using BACKEND into a COLS by ROWS region.
-SCROLL-PX, VIEW-H, SCREEN-ROW, SCREEN-COL, KITTY-ID, CELL-PX-W, and
-CELL-PX-H control viewport cropping and placement.  Returns a result plist."
+SCROLL-PX, VIEW-H, SCREEN-ROW, SCREEN-COL, KITTY-ID, CELL-PX-W, CELL-PX-H,
+ALREADY-SCALED, and SYNC-OUTPUT control viewport cropping, Retina scaling,
+synchronization, and placement.  Returns a result plist."
   (let* ((c (max 1 (truncate cols)))
          (r (max 1 (truncate rows)))
-         (vh (or view-h (* r cell-px-h))))
+         (cell-info
+          (cond
+           ((and cell-px-w cell-px-h already-scaled)
+            (list :cell-w cell-px-w :cell-h cell-px-h))
+           ((and cell-px-w cell-px-h)
+            (codetracer-graphics-scale-cell-size cell-px-w cell-px-h backend))
+           (t
+            (codetracer-graphics-detect-cell-size backend))))
+         (cw (or (and already-scaled cell-px-w) (plist-get cell-info :cell-w)))
+         (ch (or (and already-scaled cell-px-h) (plist-get cell-info :cell-h)))
+         (vh (or view-h (* r ch))))
     (pcase backend
       ('gui
        (let* ((png (codetracer-graphics--ensure-png
-                    rendered scroll-px vh (min (* c cell-px-w) 960) (min (* r cell-px-h) 960)))
+                    rendered scroll-px vh (min (* c cw) 1600) (min (* r ch) 1600)))
               (img (and png (image-type-available-p 'png)
                         (create-image png 'png t))))
-         (list :backend 'gui :image img :png-bytes png)))
+         (list :backend 'gui :image img :png-bytes png :cell-w cw :cell-h ch)))
       ('octant
        (let* ((grid (codetracer-graphics--ensure-grid rendered scroll-px vh c (* r 2)))
               (lines (codetracer-graphics-encode-octant-lines grid c r)))
-         (list :backend 'octant :lines lines)))
+         (list :backend 'octant :lines lines :cell-w cw :cell-h ch)))
       ('sixel
        (let* ((grid (codetracer-graphics--ensure-grid
-                     rendered scroll-px vh (min (* c cell-px-w) 640) (min (* r cell-px-h) 640)))
+                     rendered scroll-px vh (min (* c cw) 1280) (min (* r ch) 1280)))
               (payload (codetracer-graphics-encode-sixel grid))
-              (esc (codetracer-graphics-place-escape screen-row screen-col payload)))
+              (esc (codetracer-graphics-place-escape screen-row screen-col payload sync-output)))
          (codetracer-graphics-write-escape esc)
-         (list :backend 'sixel :payload payload :escape esc)))
+         (list :backend 'sixel :payload payload :escape esc :cell-w cw :cell-h ch)))
       ('kitty
        (let* ((kid (or kitty-id (codetracer-graphics-alloc-kitty-id)))
               (png (codetracer-graphics--ensure-png
-                    rendered scroll-px vh (min (* c cell-px-w) 800) (min (* r cell-px-h) 800)))
+                    rendered scroll-px vh (min (* c cw) 1600) (min (* r ch) 1600)))
               (payload (codetracer-graphics-encode-kitty png :id kid :cols c :rows r))
-              (esc (codetracer-graphics-place-escape screen-row screen-col payload)))
+              (esc (codetracer-graphics-place-escape screen-row screen-col payload sync-output)))
          (codetracer-graphics-write-escape esc)
-         (list :backend 'kitty :kitty-id kid :payload payload :escape esc)))
+         (list :backend 'kitty :kitty-id kid :payload payload :escape esc :cell-w cw :cell-h ch)))
       ('iterm2
        (let* ((png (codetracer-graphics--ensure-png
-                    rendered scroll-px vh (min (* c cell-px-w) 800) (min (* r cell-px-h) 800)))
+                    rendered scroll-px vh (min (* c cw) 1600) (min (* r ch) 1600)))
               (payload (codetracer-graphics-encode-iterm2 png :cols c :rows r))
-              (esc (codetracer-graphics-place-escape screen-row screen-col payload)))
+              (esc (codetracer-graphics-place-escape screen-row screen-col payload sync-output)))
          (codetracer-graphics-write-escape esc)
-         (list :backend 'iterm2 :payload payload :escape esc)))
+         (list :backend 'iterm2 :payload payload :escape esc :cell-w cw :cell-h ch)))
       (_ nil))))
+
+;;;; Optional persistent native frame host (`codetracer-graphics-host-command`)
+
+(defun codetracer-graphics-resolve-host-command (&optional override)
+  "Resolve the persistent native frame host command as a list, or nil.
+OVERRIDE takes precedence over `codetracer-graphics-host-command' and
+the environment variable `CODETRACER_GRAPHICS_HOST'."
+  (let* ((raw (or override
+                  codetracer-graphics-host-command
+                  (let ((env (getenv "CODETRACER_GRAPHICS_HOST")))
+                    (and env (not (string-empty-p env)) env))))
+         (cmd (cond
+               ((and (stringp raw) (not (string-empty-p raw))) (list raw))
+               ((and (listp raw) (stringp (car raw))) raw)
+               (t nil))))
+    (when (and cmd
+               (or (and (file-name-absolute-p (car cmd)) (file-executable-p (car cmd)))
+                   (executable-find (car cmd))))
+      cmd)))
+
+(defun codetracer-graphics-host-status ()
+  "Return a status plist for the persistent native frame host subprocess."
+  (list :running (and codetracer-graphics--host-proc
+                      (process-live-p codetracer-graphics--host-proc)
+                      t)
+        :command codetracer-graphics--host-cmd
+        :pending codetracer-graphics--host-pending
+        :last-enc-us codetracer-graphics--host-enc-us
+        :last-bytes codetracer-graphics--host-bytes
+        :frames codetracer-graphics--host-frames))
+
+(defun codetracer-graphics-host-stop ()
+  "Stop the persistent native frame host subprocess if running."
+  (let ((proc codetracer-graphics--host-proc))
+    (setq codetracer-graphics--host-proc nil
+          codetracer-graphics--host-cmd nil
+          codetracer-graphics--host-stdout-buf ""
+          codetracer-graphics--host-pending 0)
+    (clrhash codetracer-graphics--host-callbacks)
+    (when (and proc (process-live-p proc))
+      (ignore-errors (process-send-string proc "QUIT\n"))
+      (ignore-errors (delete-process proc)))))
+
+(defun codetracer-graphics--host-filter (_proc chunk)
+  "Process stdout CHUNK lines from the persistent native frame host."
+  (setq codetracer-graphics--host-stdout-buf
+        (concat codetracer-graphics--host-stdout-buf chunk))
+  (let ((nl nil))
+    (while (setq nl (string-search "\n" codetracer-graphics--host-stdout-buf))
+      (let ((line (substring codetracer-graphics--host-stdout-buf 0 nl)))
+        (setq codetracer-graphics--host-stdout-buf
+              (substring codetracer-graphics--host-stdout-buf (1+ nl)))
+        (when (string-match "^OK \\([^ ]+\\) \\([0-9]+\\) \\([0-9]+\\) \\([^ ]+\\)" line)
+          (let* ((id (match-string 1 line))
+                 (enc-us (string-to-number (match-string 2 line)))
+                 (raw-len (string-to-number (match-string 3 line)))
+                 (b64 (match-string 4 line))
+                 (esc (base64-decode-string b64))
+                 (cb (gethash id codetracer-graphics--host-callbacks)))
+            (remhash id codetracer-graphics--host-callbacks)
+            (setq codetracer-graphics--host-pending
+                  (max 0 (1- codetracer-graphics--host-pending))
+                  codetracer-graphics--host-enc-us enc-us
+                  codetracer-graphics--host-bytes raw-len
+                  codetracer-graphics--host-frames
+                  (1+ codetracer-graphics--host-frames))
+            (when (and (stringp esc) (not (string-empty-p esc)))
+              (codetracer-graphics-write-escape esc))
+            (when (functionp cb)
+              (funcall cb (list :id id
+                                :enc-us enc-us
+                                :raw-bytes raw-len
+                                :escape esc)))))))))
+
+(defun codetracer-graphics-host-start (&optional command)
+  "Start the persistent native frame host subprocess over an async pipe.
+Optional COMMAND overrides `codetracer-graphics-host-command'.  Returns the
+live process object, or nil if no host command is configured."
+  (let ((cmd (codetracer-graphics-resolve-host-command command)))
+    (when cmd
+      (if (and codetracer-graphics--host-proc
+               (process-live-p codetracer-graphics--host-proc)
+               (equal codetracer-graphics--host-cmd cmd))
+          codetracer-graphics--host-proc
+        (when (and codetracer-graphics--host-proc
+                   (process-live-p codetracer-graphics--host-proc))
+          (codetracer-graphics-host-stop))
+        (setq codetracer-graphics--host-stdout-buf ""
+              codetracer-graphics--host-pending 0
+              codetracer-graphics--host-cmd cmd
+              codetracer-graphics--host-proc
+              (make-process
+               :name "codetracer-gfx-host"
+               :command cmd
+               :coding 'binary
+               :noquery t
+               :connection-type 'pipe
+               :filter #'codetracer-graphics--host-filter
+               :sentinel (lambda (p _ev)
+                           (when (and (eq p codetracer-graphics--host-proc)
+                                      (not (process-live-p p)))
+                             (setq codetracer-graphics--host-proc nil
+                                   codetracer-graphics--host-pending 0)))))
+        (add-hook 'kill-emacs-hook #'codetracer-graphics-host-stop)
+        codetracer-graphics--host-proc))))
+
+(cl-defun codetracer-graphics-render-via-host
+    (&key (id "frame") (kind "vivafolio") (tick 0) phase-ms
+          (px-w 320) (px-h 96) (crop-top-px 0) crop-h-px
+          (backend 'sixel) (screen-row 1) (screen-col 1)
+          (sync-output codetracer-graphics-sync-output)
+          (palette "666") command on-frame)
+  "Dispatch one `RENDER' request to the persistent native frame host.
+Keys ID, KIND, TICK, PHASE-MS, PX-W, PX-H, CROP-TOP-PX, CROP-H-PX, BACKEND,
+SCREEN-ROW, SCREEN-COL, SYNC-OUTPUT, PALETTE, COMMAND, and ON-FRAME
+configure the frame request.  Returns non-nil when sent, or nil when no
+host is available."
+  (when-let ((proc (codetracer-graphics-host-start command)))
+    (let* ((w (max 24 (truncate px-w)))
+           (h (max 16 (truncate px-h)))
+           (ctop (max 0 (min (1- h) (truncate crop-top-px))))
+           (ch (max 1 (min (- h ctop) (truncate (or crop-h-px h)))))
+           (pms (if phase-ms
+                    (truncate phase-ms)
+                  (truncate (* 1000.0 (- (float-time) codetracer-graphics--host-start-time)))))
+           (hbackend (if (memq backend '(octant halfblock)) "halfblock" "sixel"))
+           (sflag (if sync-output 1 0))
+           (req (format "RENDER %s %s %d %d %d %d %d %d %s %d %d %d %s\n"
+                        id kind (truncate tick) pms w h ctop ch hbackend
+                        (max 1 (truncate screen-row))
+                        (max 1 (truncate screen-col))
+                        sflag palette)))
+      (when (functionp on-frame)
+        (puthash (format "%s" id) on-frame codetracer-graphics--host-callbacks))
+      (setq codetracer-graphics--host-pending (1+ codetracer-graphics--host-pending))
+      (process-send-string proc req)
+      t)))
 
 ;;;; Nested Inline Graphics API (anchors graphics inside regular panel buffers)
 
@@ -921,6 +1253,89 @@ Accounts for heights of earlier nested graphics in TABLE."
              table)
     rel))
 
+(defun codetracer-graphics--cancel-timer (timer)
+  "Cancel TIMER if it is a live Emacs timer."
+  (when (timerp timer)
+    (cancel-timer timer))
+  nil)
+
+(defun codetracer-graphics--line-gutter-cols ()
+  "Return the line-number display gutter column width for the current buffer."
+  (if (bound-and-true-p display-line-numbers-mode)
+      (+ (or (and (fboundp 'line-number-display-width)
+                  (line-number-display-width 'columns))
+             4)
+         1)
+    0))
+
+(cl-defun codetracer-graphics-compute-inline-clip
+    (window buffer anchor-pos rows &key width-cols (backend 'sixel)
+            cell-px-w cell-px-h posn-fn fallback-rel-row)
+  "Compute exact 1-based screen rect and top/bottom crop for an inline overlay.
+WINDOW displays BUFFER with an `after-string' overlay of ROWS lines anchored
+at ANCHOR-POS.  Uses `posn-at-point' (or POSN-FN) on both ANCHOR-POS and
+the next buffer line so partially scrolled-off top AND bottom blocks crop
+cleanly.  WIDTH-COLS, BACKEND, CELL-PX-W, CELL-PX-H, and FALLBACK-REL-ROW
+configure geometry and Retina cell scaling."
+  (when (and window (window-live-p window) (buffer-live-p buffer))
+    (with-current-buffer buffer
+      (let* ((edges (window-edges window))
+             (win-left (nth 0 edges))
+             (win-top (nth 1 edges))
+             (body-w (max 1 (window-body-width window)))
+             (body-h (max 1 (window-body-height window)))
+             (win-bot (+ win-top body-h -1))
+             (gutter (codetracer-graphics--line-gutter-cols))
+             (text-col (+ win-left gutter))
+             (avail-cols (max 1 (- body-w gutter)))
+             (cols (if width-cols
+                       (min (max 1 (truncate width-cols)) avail-cols)
+                     avail-cols))
+             (n-rows (max 1 (truncate rows)))
+             (next-pos (save-excursion
+                         (goto-char anchor-pos)
+                         (when (= (forward-line 1) 0)
+                           (point))))
+             (pfn (or posn-fn #'posn-at-point))
+             (p-cur (funcall pfn anchor-pos window))
+             (p-next (and next-pos (funcall pfn next-pos window)))
+             (cr-next (and p-next (posn-col-row p-next)))
+             (cr-cur (and p-cur (posn-col-row p-cur)))
+             (first-vrow
+              (cond
+               (cr-next (+ win-top (- (cdr cr-next) n-rows)))
+               (cr-cur (+ win-top (cdr cr-cur) 1))
+               ((numberp fallback-rel-row) (+ win-top fallback-rel-row))
+               (t nil))))
+        (when first-vrow
+          (let* ((vis-top (max win-top first-vrow))
+                 (vis-bot (min win-bot (+ first-vrow n-rows -1))))
+            (when (<= vis-top vis-bot)
+              (let* ((crop-top-rows (- vis-top first-vrow))
+                     (crop-rows (1+ (- vis-bot vis-top)))
+                     (crop-bottom-rows (max 0 (- n-rows crop-top-rows crop-rows)))
+                     (cell-info (if (and cell-px-w cell-px-h)
+                                    (codetracer-graphics-scale-cell-size
+                                     cell-px-w cell-px-h backend)
+                                  (codetracer-graphics-detect-cell-size backend)))
+                     (cw (plist-get cell-info :cell-w))
+                     (ch (plist-get cell-info :cell-h)))
+                (list :screen-row (1+ vis-top)
+                      :screen-col (1+ text-col)
+                      :cols cols
+                      :rows n-rows
+                      :vis-rows crop-rows
+                      :crop-top-rows crop-top-rows
+                      :crop-bottom-rows crop-bottom-rows
+                      :cell-w cw
+                      :cell-h ch
+                      :px-w (* cols cw)
+                      :px-h (* n-rows ch)
+                      :crop-top-px (* crop-top-rows ch)
+                      :crop-h-px (* crop-rows ch)
+                      :win-top win-top
+                      :win-bot win-bot)))))))))
+
 (defun codetracer-graphics--paint-nested-entry (buffer entry window)
   "Render or cull nested graphic ENTRY in BUFFER for WINDOW."
   (when (buffer-live-p buffer)
@@ -932,33 +1347,41 @@ Accounts for heights of earlier nested graphics in TABLE."
              (backend (or (plist-get entry :backend)
                           (codetracer-graphics-resolve-backend)
                           (codetracer-graphics-detect-backend)))
-             (edges (and window (window-live-p window) (window-edges window)))
-             (win-left (if edges (nth 0 edges) 0))
-             (win-top (if edges (nth 1 edges) 0))
              (win-w (if (and window (window-live-p window))
                         (max 1 (window-body-width window))
                       40))
-             (win-h (if (and window (window-live-p window))
-                        (max 1 (window-body-height window))
-                      20))
              (cols (min win-w (or (plist-get entry :width-cols) win-w)))
-             (cell-w (or (plist-get entry :cell-px-w) 8))
-             (cell-h (or (plist-get entry :cell-px-h) 16))
-             (rendered (or (plist-get entry :rendered)
-                           (codetracer-graphics-render-source
-                            (plist-get entry :spec)
-                            :px-width (* cols cell-w)
-                            :px-height (* rows cell-h)
-                            :theme (or (plist-get entry :theme) 'dark)
-                            :use-renderer (if (plist-member (plist-get entry :spec) :use-renderer)
-                                              (plist-get (plist-get entry :spec) :use-renderer)
-                                            t)))))
+             (cell-info (if (and (plist-get entry :cell-px-w)
+                                 (plist-get entry :cell-px-h))
+                            (codetracer-graphics-scale-cell-size
+                             (plist-get entry :cell-px-w)
+                             (plist-get entry :cell-px-h)
+                             backend)
+                          (codetracer-graphics-detect-cell-size backend)))
+             (cell-w (plist-get cell-info :cell-w))
+             (cell-h (plist-get cell-info :cell-h))
+             (spec (plist-get entry :spec))
+             (host-kind (or (plist-get spec :host-kind) (plist-get spec :kind)))
+             (use-host (and host-kind
+                            (codetracer-graphics-resolve-host-command
+                             (plist-get spec :host-command))))
+             (rendered (unless use-host
+                         (or (plist-get entry :rendered)
+                             (codetracer-graphics-render-source
+                              spec
+                              :px-width (* cols cell-w)
+                              :px-height (* rows cell-h)
+                              :theme (or (plist-get entry :theme) 'dark)
+                              :use-renderer (if (plist-member spec :use-renderer)
+                                                (plist-get spec :use-renderer)
+                                              t))))))
         (plist-put entry :line line)
-        (plist-put entry :rendered rendered)
+        (when rendered
+          (plist-put entry :rendered rendered))
         (let ((pos (codetracer-graphics--line-end-pos line)))
           (if (and ov (overlay-buffer ov))
               (move-overlay ov pos pos buffer)
-            (setq ov (make-overlay pos pos buffer))
+            (setq ov (make-overlay pos pos buffer nil t))
             (overlay-put ov 'codetracer-nested-graphic (plist-get entry :id))
             (plist-put entry :overlay ov)))
         (pcase backend
@@ -967,7 +1390,8 @@ Accounts for heights of earlier nested graphics in TABLE."
                         'gui rendered
                         :cols cols :rows rows
                         :scroll-px (or (plist-get entry :scroll-px) 0)
-                        :cell-px-w cell-w :cell-px-h cell-h))
+                        :cell-px-w cell-w :cell-px-h cell-h
+                        :already-scaled t))
                   (img (plist-get res :image))
                   (alt (or (plist-get entry :alt-text) "[graphic]")))
              (overlay-put ov 'after-string
@@ -981,7 +1405,8 @@ Accounts for heights of earlier nested graphics in TABLE."
                         'octant rendered
                         :cols cols :rows rows
                         :scroll-px (or (plist-get entry :scroll-px) 0)
-                        :cell-px-w cell-w :cell-px-h cell-h))
+                        :cell-px-w cell-w :cell-px-h cell-h
+                        :already-scaled t))
                   (lines (plist-get res :lines)))
              (overlay-put ov 'after-string (concat "\n" (string-join lines "\n")))
              (plist-put entry :visible (not (null window)))))
@@ -997,38 +1422,75 @@ Accounts for heights of earlier nested graphics in TABLE."
                    (plist-put entry :kitty-id nil))
                  (plist-put entry :visible nil))
              (let* ((start-line (line-number-at-pos (window-start window)))
-                    (rel-top (codetracer-graphics--nested-rel-row
-                              codetracer-graphics--nested line start-line))
-                    (rel-bot (+ rel-top rows -1)))
-               (if (or (< line start-line) (>= rel-top win-h) (< rel-bot 0))
+                    (fallback-rel
+                     (when (and noninteractive (>= line start-line))
+                       (codetracer-graphics--nested-rel-row
+                        codetracer-graphics--nested line start-line)))
+                    (clip (codetracer-graphics-compute-inline-clip
+                           window buffer (overlay-start ov) rows
+                           :width-cols (plist-get entry :width-cols)
+                           :backend backend
+                           :cell-px-w (plist-get entry :cell-px-w)
+                           :cell-px-h (plist-get entry :cell-px-h)
+                           :fallback-rel-row fallback-rel)))
+               (if (null clip)
                    (progn
                      (when-let ((kid (plist-get entry :kitty-id)))
                        (codetracer-graphics-write-escape
                         (codetracer-graphics-encode-kitty-delete kid))
                        (plist-put entry :kitty-id nil))
+                     (plist-put entry :clip nil)
                      (plist-put entry :visible nil))
-                 (let* ((clip-top (max 0 (- rel-top)))
-                        (vis-start (max 0 rel-top))
-                        (vis-end (min (1- win-h) rel-bot))
-                        (vis-rows (1+ (- vis-end vis-start)))
+                 (let* ((vis-rows (plist-get clip :vis-rows))
+                        (screen-row (plist-get clip :screen-row))
+                        (screen-col (plist-get clip :screen-col))
+                        (clip-cols (plist-get clip :cols))
                         (eff-scroll (+ (or (plist-get entry :scroll-px) 0)
-                                       (* clip-top cell-h)))
-                        (screen-row (+ win-top 1 vis-start))
-                        (screen-col (1+ win-left))
-                        (res (codetracer-graphics-emit
-                              backend rendered
-                              :cols cols :rows vis-rows
-                              :scroll-px eff-scroll
-                              :view-h (* vis-rows cell-h)
-                              :screen-row screen-row
-                              :screen-col screen-col
-                              :kitty-id (plist-get entry :kitty-id)
-                              :cell-px-w cell-w :cell-px-h cell-h)))
-                   (plist-put entry :kitty-id (plist-get res :kitty-id))
-                   (plist-put entry :screen-row screen-row)
-                   (plist-put entry :screen-col screen-col)
-                   (plist-put entry :visible-rows vis-rows)
-                   (plist-put entry :visible t)))))))))))
+                                       (plist-get clip :crop-top-px))))
+                   (if use-host
+                       (progn
+                         (when-let ((kid (plist-get entry :kitty-id)))
+                           (codetracer-graphics-write-escape
+                            (codetracer-graphics-encode-kitty-delete kid))
+                           (plist-put entry :kitty-id nil))
+                         (codetracer-graphics-render-via-host
+                          :id (plist-get entry :id)
+                          :kind host-kind
+                          :tick (or (plist-get spec :tick) 0)
+                          :px-w (plist-get clip :px-w)
+                          :px-h (plist-get clip :px-h)
+                          :crop-top-px (plist-get clip :crop-top-px)
+                          :crop-h-px (plist-get clip :crop-h-px)
+                          :backend backend
+                          :screen-row screen-row
+                          :screen-col screen-col
+                          :sync-output (if (plist-member spec :sync-output)
+                                           (plist-get spec :sync-output)
+                                         codetracer-graphics-sync-output)
+                          :command (plist-get spec :host-command)
+                          :on-frame (plist-get spec :on-frame))
+                         (plist-put entry :screen-row screen-row)
+                         (plist-put entry :screen-col screen-col)
+                         (plist-put entry :visible-rows vis-rows)
+                         (plist-put entry :clip clip)
+                         (plist-put entry :visible t))
+                     (let ((res (codetracer-graphics-emit
+                                 backend rendered
+                                 :cols clip-cols :rows vis-rows
+                                 :scroll-px eff-scroll
+                                 :view-h (plist-get clip :crop-h-px)
+                                 :screen-row screen-row
+                                 :screen-col screen-col
+                                 :kitty-id (plist-get entry :kitty-id)
+                                 :cell-px-w (plist-get clip :cell-w)
+                                 :cell-px-h (plist-get clip :cell-h)
+                                 :already-scaled t)))
+                       (plist-put entry :kitty-id (plist-get res :kitty-id))
+                       (plist-put entry :screen-row screen-row)
+                       (plist-put entry :screen-col screen-col)
+                       (plist-put entry :visible-rows vis-rows)
+                       (plist-put entry :clip clip)
+                       (plist-put entry :visible t)))))))))))))
 
 (defun codetracer-graphics-refresh-buffer (&optional buffer window)
   "Re-evaluate visibility culling and positions for nested graphics in BUFFER.
@@ -1047,6 +1509,26 @@ WINDOW defaults to the live window showing BUFFER."
             (dolist (rec ordered)
               (codetracer-graphics--paint-nested-entry buf rec win))))))))
 
+(defun codetracer-graphics--schedule-nested-resize (buffer &optional delay)
+  "Schedule a debounced resize repaint for nested graphics in BUFFER.
+DELAY defaults to `codetracer-graphics-resize-debounce'."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (codetracer-graphics--cancel-timer codetracer-graphics--resize-timer)
+      (setq codetracer-graphics--resize-timer
+            (run-with-timer
+             (or delay codetracer-graphics-resize-debounce)
+             nil
+             (lambda (buf)
+               (when (buffer-live-p buf)
+                 (with-current-buffer buf
+                   (setq codetracer-graphics--resize-timer nil)
+                   (codetracer-graphics-detect-raw-cell-size :refresh t)
+                   (when (and (not noninteractive) (not (display-graphic-p)))
+                     (redraw-display))
+                   (codetracer-graphics-refresh-buffer buf))))
+             buffer)))))
+
 (defun codetracer-graphics--on-window-scroll (window _new-start)
   "Refresh nested graphics when WINDOW scrolls."
   (when (window-live-p window)
@@ -1054,17 +1536,29 @@ WINDOW defaults to the live window showing BUFFER."
 
 (defun codetracer-graphics--on-window-config-change ()
   "Refresh nested graphics in the current buffer for the active layout."
-  (codetracer-graphics-refresh-buffer (current-buffer)))
+  (codetracer-graphics--schedule-nested-resize (current-buffer)))
+
+(defun codetracer-graphics--on-nested-size-change (_frame)
+  "Schedule a debounced resize repaint for buffers with nested graphics."
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (and codetracer-graphics--nested (get-buffer-window buf t))
+          (codetracer-graphics--schedule-nested-resize buf))))))
 
 (defun codetracer-graphics--on-kill-buffer ()
   "Clean up all nested graphics when a panel buffer is killed."
+  (setq codetracer-graphics--resize-timer
+        (codetracer-graphics--cancel-timer codetracer-graphics--resize-timer))
   (codetracer-graphics-clear-nested (current-buffer)))
 
 (defun codetracer-graphics--install-buffer-hooks ()
-  "Attach buffer-local scroll, resize, and teardown hooks."
+  "Attach buffer-local scroll, debounced resize, and teardown hooks."
   (add-hook 'window-scroll-functions #'codetracer-graphics--on-window-scroll nil t)
   (add-hook 'window-configuration-change-hook
             #'codetracer-graphics--on-window-config-change nil t)
+  (add-hook 'window-size-change-functions
+            #'codetracer-graphics--on-nested-size-change)
   (add-hook 'kill-buffer-hook #'codetracer-graphics--on-kill-buffer nil t))
 
 (defun codetracer-graphics-insert-nested (buffer spec)
@@ -1091,11 +1585,20 @@ SPEC is a plist carrying `:id', `:line', `:height_rows' (or `:height-rows'),
                               :html (plist-get spec :html)
                               :grid (plist-get spec :grid)
                               :view (plist-get spec :view)
+                              :host-kind (or (plist-get spec :host-kind)
+                                             (plist-get spec :host_kind))
+                              :kind (plist-get spec :kind)
+                              :host-command (or (plist-get spec :host-command)
+                                                (plist-get spec :host_command))
+                              :tick (plist-get spec :tick)
+                              :on-frame (plist-get spec :on-frame)
                               :use-renderer (if (plist-member spec :use-renderer)
                                                 (plist-get spec :use-renderer)
                                               t)))
              (existing (gethash id codetracer-graphics--nested))
              (entry (or existing (list :id id))))
+        (when (plist-member spec :sync-output)
+          (plist-put norm-spec :sync-output (plist-get spec :sync-output)))
         (plist-put entry :line line)
         (plist-put entry :height-rows (max 1 (or (plist-get spec :height-rows)
                                                  (plist-get spec :height_rows)
@@ -1109,8 +1612,8 @@ SPEC is a plist carrying `:id', `:line', `:height_rows' (or `:height-rows'),
                                        (plist-get spec :alt_text)))
         (plist-put entry :backend (plist-get spec :backend))
         (plist-put entry :theme (plist-get spec :theme))
-        (plist-put entry :cell-px-w (or (plist-get spec :cell-px-w) 8))
-        (plist-put entry :cell-px-h (or (plist-get spec :cell-px-h) 16))
+        (plist-put entry :cell-px-w (plist-get spec :cell-px-w))
+        (plist-put entry :cell-px-h (plist-get spec :cell-px-h))
         (plist-put entry :spec norm-spec)
         (plist-put entry :rendered nil)
         (puthash id entry codetracer-graphics--nested)
@@ -1181,6 +1684,68 @@ SPEC is a plist carrying `:id', `:line', `:height_rows' (or `:height-rows'),
             chars))
     (apply #'string (nreverse chars))))
 
+(defun codetracer-graphics--panel-clear-timers (st)
+  "Cancel any pending paint or resize timers stored in panel state ST."
+  (when st
+    (plist-put st :paint-timer
+               (codetracer-graphics--cancel-timer (plist-get st :paint-timer)))
+    (plist-put st :resize-timer
+               (codetracer-graphics--cancel-timer (plist-get st :resize-timer)))))
+
+(defun codetracer-graphics--schedule-panel-paint (st esc &optional delay)
+  "Schedule deferred terminal write of ESC for panel state ST after DELAY.
+Cancels any existing `:paint-timer' stored in ST before arming a new one
+so overlapping Sixel or iTerm2 frames can never interleave."
+  (codetracer-graphics--cancel-timer (plist-get st :paint-timer))
+  (let ((timer (run-with-timer
+                (or delay 0.03)
+                nil
+                (lambda (state bytes)
+                  (plist-put state :paint-timer nil)
+                  (codetracer-graphics-write-escape bytes))
+                st esc)))
+    (plist-put st :paint-timer timer)
+    timer))
+
+(defun codetracer-graphics--schedule-panel-resize (buffer &optional delay)
+  "Schedule a debounced resize repaint for graphics panel BUFFER after DELAY.
+DELAY defaults to `codetracer-graphics-resize-debounce' (0.07 seconds)."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when-let ((st codetracer-graphics--panel-state))
+        (codetracer-graphics--cancel-timer (plist-get st :resize-timer))
+        (let ((timer
+               (run-with-timer
+                (or delay codetracer-graphics-resize-debounce)
+                nil
+                (lambda (buf)
+                  (when (buffer-live-p buf)
+                    (with-current-buffer buf
+                      (when-let ((pst codetracer-graphics--panel-state))
+                        (plist-put pst :resize-timer nil)
+                        (when (get-buffer-window buf t)
+                          (codetracer-graphics-detect-raw-cell-size :refresh t)
+                          (when (and (not noninteractive) (not (display-graphic-p)))
+                            (redraw-display))
+                          (codetracer-graphics-panel-render t))))))
+                buffer)))
+          (plist-put st :resize-timer timer)
+          timer)))))
+
+(defun codetracer-graphics--panel-resolve-cell-size (st &optional refresh)
+  "Resolve backend-scaled cell dimensions for panel state ST.
+When REFRESH is non-nil, re-probes raw terminal cell dimensions."
+  (let* ((backend (plist-get st :backend))
+         (exp-w (plist-get st :explicit-cell-w))
+         (exp-h (plist-get st :explicit-cell-h))
+         (info (if (and exp-w exp-h)
+                   (codetracer-graphics-scale-cell-size exp-w exp-h backend)
+                 (codetracer-graphics-detect-cell-size backend :refresh refresh))))
+    (plist-put st :cell-px-w (plist-get info :cell-w))
+    (plist-put st :cell-px-h (plist-get info :cell-h))
+    (plist-put st :hidpi (plist-get info :hidpi))
+    info))
+
 (defun codetracer-graphics--panel-clear-kitty (st)
   "Emit a Kitty delete command for panel state ST when active."
   (when-let ((kid (plist-get st :kitty-id)))
@@ -1208,6 +1773,7 @@ SPEC is a plist carrying `:id', `:line', `:height_rows' (or `:height-rows'),
 When FORCE is non-nil, re-render the underlying source image."
   (let ((st codetracer-graphics--panel-state))
     (when st
+      (codetracer-graphics--panel-resolve-cell-size st nil)
       (let* ((buf (current-buffer))
              (win (or (get-buffer-window buf t) (selected-window)))
              (edges (and (window-live-p win) (window-edges win)))
@@ -1219,10 +1785,17 @@ When FORCE is non-nil, re-render the underlying source image."
              (cell-h (plist-get st :cell-px-h))
              (px-w (* cols cell-w))
              (view-h (* rows cell-h))
-             (backend (plist-get st :backend)))
-        (when (or force
-                  (null (plist-get st :rendered))
-                  (not (eql (plist-get st :rendered-w) px-w)))
+             (backend (plist-get st :backend))
+             (host-kind (plist-get st :host-kind))
+             (use-host (and host-kind
+                            (codetracer-graphics-resolve-host-command
+                             (plist-get st :host-command)))))
+        (cond
+         (use-host
+          (plist-put st :total-h (max view-h (or (plist-get st :total-h) view-h))))
+         ((or force
+              (null (plist-get st :rendered))
+              (not (eql (plist-get st :rendered-w) px-w)))
           (let ((rendered (codetracer-graphics-render-source
                            (codetracer-graphics--panel-source st)
                            :px-width px-w
@@ -1231,7 +1804,7 @@ When FORCE is non-nil, re-render the underlying source image."
                            :use-renderer (plist-get st :use-renderer))))
             (plist-put st :rendered rendered)
             (plist-put st :rendered-w px-w)
-            (plist-put st :total-h (or (plist-get rendered :height) (* view-h 3)))))
+            (plist-put st :total-h (or (plist-get rendered :height) (* view-h 3))))))
         (let* ((clip (codetracer-graphics-clip-viewport
                       (plist-get st :total-h) view-h (plist-get st :scroll-px) rows))
                (label (if (plist-get st :file-path)
@@ -1255,22 +1828,44 @@ When FORCE is non-nil, re-render the underlying source image."
                 (defer-term (and (not noninteractive)
                                  (null codetracer-graphics-writer)
                                  (memq backend '(sixel kitty iterm2))))
+                (sync-opt (if (plist-member st :sync-output)
+                              (plist-get st :sync-output)
+                            codetracer-graphics-sync-output))
                 (deferred-esc nil)
                 (res nil))
-            (if defer-term
-                ;; Capture escape without writing yet so Emacs finishes buffer
-                ;; & mode-line redisplay first and cannot wipe the terminal image.
-                (let ((codetracer-graphics-writer
-                       (lambda (bytes) (setq deferred-esc bytes))))
-                  (setq res (codetracer-graphics-emit
-                             backend (plist-get st :rendered)
-                             :cols cols :rows rows
-                             :scroll-px (plist-get clip :scroll-px)
-                             :view-h view-h
-                             :screen-row (1+ win-top)
-                             :screen-col (1+ win-left)
-                             :kitty-id (plist-get st :kitty-id)
-                             :cell-px-w cell-w :cell-px-h cell-h)))
+            (cond
+             (use-host
+              (let ((tick (1+ (or (plist-get st :tick) 0))))
+                (plist-put st :tick tick)
+                (codetracer-graphics-render-via-host
+                 :id "graphics-panel"
+                 :kind host-kind
+                 :tick tick
+                 :px-w px-w :px-h view-h
+                 :crop-top-px 0 :crop-h-px view-h
+                 :backend backend
+                 :screen-row (1+ win-top)
+                 :screen-col (1+ win-left)
+                 :sync-output sync-opt
+                 :command (plist-get st :host-command))
+                (setq res (list :backend backend :host t))))
+             (defer-term
+              ;; Capture escape without writing yet so Emacs finishes buffer
+              ;; & mode-line redisplay first and cannot wipe the terminal image.
+              (let ((codetracer-graphics-writer
+                     (lambda (bytes) (setq deferred-esc bytes))))
+                (setq res (codetracer-graphics-emit
+                           backend (plist-get st :rendered)
+                           :cols cols :rows rows
+                           :scroll-px (plist-get clip :scroll-px)
+                           :view-h view-h
+                           :screen-row (1+ win-top)
+                           :screen-col (1+ win-left)
+                           :kitty-id (plist-get st :kitty-id)
+                           :cell-px-w cell-w :cell-px-h cell-h
+                           :already-scaled t
+                           :sync-output sync-opt))))
+             (t
               (setq res (codetracer-graphics-emit
                          backend (plist-get st :rendered)
                          :cols cols :rows rows
@@ -1279,7 +1874,9 @@ When FORCE is non-nil, re-render the underlying source image."
                          :screen-row (1+ win-top)
                          :screen-col (1+ win-left)
                          :kitty-id (plist-get st :kitty-id)
-                         :cell-px-w cell-w :cell-px-h cell-h)))
+                         :cell-px-w cell-w :cell-px-h cell-h
+                         :already-scaled t
+                         :sync-output sync-opt))))
             (erase-buffer)
             (pcase backend
               ('gui
@@ -1297,10 +1894,7 @@ When FORCE is non-nil, re-render the underlying source image."
             (force-mode-line-update)
             (when (and defer-term deferred-esc)
               (redisplay t)
-              (let ((esc deferred-esc))
-                (run-with-timer 0.03 nil
-                                (lambda ()
-                                  (codetracer-graphics-write-escape esc)))))
+              (codetracer-graphics--schedule-panel-paint st deferred-esc 0.03))
             res))))))
 
 (defun codetracer-graphics-scroll-down (&optional pixels)
@@ -1390,11 +1984,21 @@ When FORCE is non-nil, re-render the underlying source image."
   "Close the graphics panel and clean up all active graphics placements."
   (interactive)
   (when-let ((st codetracer-graphics--panel-state))
+    (codetracer-graphics--panel-clear-timers st)
     (codetracer-graphics--panel-clear-kitty st))
   (let ((win (get-buffer-window (current-buffer) t)))
     (kill-buffer (current-buffer))
     (when (and win (window-live-p win) (> (length (window-list)) 1))
       (delete-window win))))
+
+(defun codetracer-graphics--on-panel-size-change (_frame)
+  "Schedule a debounced resize repaint for active graphics panel buffers."
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (and codetracer-graphics--panel-state
+                   (get-buffer-window buf t))
+          (codetracer-graphics--schedule-panel-resize buf))))))
 
 (defvar-keymap codetracer-graphics-mode-map
   :doc "Keymap for `codetracer-graphics-mode'."
@@ -1422,6 +2026,8 @@ When FORCE is non-nil, re-render the underlying source image."
   (add-hook 'kill-buffer-hook
             (lambda ()
               (when codetracer-graphics--panel-state
+                (codetracer-graphics--panel-clear-timers
+                 codetracer-graphics--panel-state)
                 (codetracer-graphics--panel-clear-kitty
                  codetracer-graphics--panel-state)))
             nil t)
@@ -1429,17 +2035,22 @@ When FORCE is non-nil, re-render the underlying source image."
             (lambda ()
               (when (and codetracer-graphics--panel-state
                          (get-buffer-window (current-buffer) t))
-                (codetracer-graphics-panel-render nil)))
-            nil t))
+                (codetracer-graphics--schedule-panel-resize (current-buffer))))
+            nil t)
+  (add-hook 'window-size-change-functions
+            #'codetracer-graphics--on-panel-size-change))
 
 ;;;###autoload
 (cl-defun codetracer-graphics-panel
-    (&optional target &key backend (theme 'dark) (use-renderer t))
+    (&optional target &key backend (theme 'dark) (use-renderer t)
+               cell-px-w cell-px-h host-command host-kind
+               (sync-output codetracer-graphics-sync-output))
   "Open CodeTracer's interactive tall graphics panel for TARGET.
 TARGET may be nil (defaults to `codetracer-graphics-default-demo' if present
 or the built-in `tall' view), a view symbol/string (`tall', `visualizer',
-`eventlog'), or a file path.  Optional keys BACKEND, THEME, and USE-RENDERER
-configure the initial panel state."
+`eventlog'), or a file path.  Optional keys BACKEND, THEME, USE-RENDERER,
+CELL-PX-W, CELL-PX-H, HOST-COMMAND, HOST-KIND, and SYNC-OUTPUT configure
+the initial panel state."
   (interactive
    (list (let ((choice (completing-read
                         "CodeTracer graphics target (blank for default): "
@@ -1460,6 +2071,8 @@ configure the initial panel state."
      ((and (stringp target) (not (string-empty-p target)))
       (setq file-path (expand-file-name target))))
     (with-current-buffer buf
+      (when codetracer-graphics--panel-state
+        (codetracer-graphics--panel-clear-timers codetracer-graphics--panel-state))
       (codetracer-graphics-mode)
       (setq codetracer-graphics--panel-state
             (list :view view
@@ -1469,9 +2082,17 @@ configure the initial panel state."
                   :scroll-px 0
                   :total-h 0
                   :view-h 0
-                  :cell-px-w 8
-                  :cell-px-h 16
-                  :use-renderer use-renderer)))
+                  :explicit-cell-w cell-px-w
+                  :explicit-cell-h cell-px-h
+                  :cell-px-w (or cell-px-w codetracer-graphics--default-cell-w)
+                  :cell-px-h (or cell-px-h codetracer-graphics--default-cell-h)
+                  :use-renderer use-renderer
+                  :host-command host-command
+                  :host-kind host-kind
+                  :sync-output sync-output
+                  :paint-timer nil
+                  :resize-timer nil))
+      (codetracer-graphics--panel-resolve-cell-size codetracer-graphics--panel-state nil))
     (let ((win (display-buffer buf '((display-buffer-in-side-window)
                                      (side . right)
                                      (slot . 0)
