@@ -15,6 +15,7 @@ jobs:
   # reproduces locally with the same command. The Nix-capable legs only: the
   # dev shell is a flake.
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Lint (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -40,6 +41,7 @@ jobs:
           retention-days: 30
 
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Test (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -65,6 +67,7 @@ jobs:
           retention-days: 30
 
   nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Nix build (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
