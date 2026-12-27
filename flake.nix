@@ -59,6 +59,7 @@
             inputsFrom = [ config.pre-commit.devShell ];
             packages = [
               emacs
+              pkgs.python3
               pkgs.just
               pkgs.git
               pkgs.nixfmt
@@ -78,13 +79,22 @@
             packageRequires = [ ];
           };
 
-          # The unit tests, which need nothing but Emacs.
-          checks.unit = pkgs.runCommand "codetracer-el-unit" { nativeBuildInputs = [ emacs ]; } ''
-            cd ${./.}
-            emacs --batch -Q -L . -L test -l test/codetracer-test.el \
-              --eval '(ert-run-tests-batch-and-exit (quote (tag unit)))'
-            touch $out
-          '';
+          # The unit tests. They need Emacs, and python3 for the mock frame
+          # host the native-host test starts.
+          checks.unit =
+            pkgs.runCommand "codetracer-el-unit"
+              {
+                nativeBuildInputs = [
+                  emacs
+                  pkgs.python3
+                ];
+              }
+              ''
+                cd ${./.}
+                emacs --batch -Q -L . -L test -l test/codetracer-test.el \
+                  --eval '(ert-run-tests-batch-and-exit (quote (tag unit)))'
+                touch $out
+              '';
         };
     };
 }

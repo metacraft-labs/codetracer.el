@@ -10,7 +10,8 @@
 ;; The unit tests (tag `unit') exercise the translations the package makes
 ;; on its own: key spellings, byte offsets, styles, a pane row's text
 ;; properties, and the projection of a layout tree onto side windows and
-;; back.  They need nothing but Emacs.
+;; back.  They need Emacs, and python3 for the mock frame host one
+;; graphics test starts.
 ;;
 ;; The scenario tests (tag `server') drive a real pane server over a real
 ;; recording, in batch Emacs's own frame, with no stand-in for either: the

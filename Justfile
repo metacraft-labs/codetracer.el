@@ -1,7 +1,8 @@
 # codetracer.el — task entry points.
 #
 # Every recipe assumes the dev shell (`nix develop`, or `direnv allow`), which
-# provides Emacs and nixfmt.
+# provides Emacs, nixfmt, and python3 (`test-unit` starts a mock frame host
+# with it).
 #
 # `test-server` drives a real CodeTracer pane server over a real recording,
 # and needs both:
