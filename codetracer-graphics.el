@@ -62,8 +62,8 @@ Set to `none' or nil to disable built-in terminal graphics."
 
 (defcustom codetracer-graphics-renderer nil
   "Path to CodeTracer's Rich HTML renderer (`ct-md-tui' or `ct-rich-render').
-When nil, CodeTracer checks `CODETRACER_GRAPHICS_RENDERER', common temp
-paths, and the variable `exec-path'."
+When nil, CodeTracer checks `CODETRACER_GRAPHICS_RENDERER' and the
+variable `exec-path'."
   :type '(choice (const :tag "Auto-detect" nil)
                  (file :tag "Renderer executable")))
 
@@ -84,9 +84,6 @@ check `CODETRACER_GRAPHICS_HOST' and fall back to built-in Elisp encoders."
   :type '(choice (const :tag "Disabled / auto-env" nil)
                  (file :tag "Host executable")
                  (repeat :tag "Command and arguments" string)))
-
-(defconst codetracer-graphics-default-demo "/tmp/ct-demos/tall-graphical-demo.html"
-  "Default tall graphical demo HTML file when present on disk.")
 
 (defconst codetracer-graphics-views '(tall visualizer eventlog)
   "Built-in views cycled by `codetracer-graphics-cycle-view'.")
@@ -757,8 +754,6 @@ wraps the sequence in DEC Synchronized Output (`CSI ? 2026 h/l')."
   (let ((candidates (delq nil
                           (list codetracer-graphics-renderer
                                 (getenv "CODETRACER_GRAPHICS_RENDERER")
-                                "/tmp/ct-md-tui-iterm"
-                                "/tmp/ct-md-tui"
                                 "ct-md-tui"
                                 "ct-rich-render"))))
     (seq-some (lambda (cmd)
@@ -958,12 +953,8 @@ Optional keys THEME, PX-WIDTH, PX-HEIGHT, and USE-RENDERER control rendering."
                    (with-temp-file tmp-html
                      (insert (plist-get source :html)))
                    (push tmp-html args))
-                  ((eq (plist-get source :view) 'visualizer)
-                   (push "--html-demo" args))
                   ((eq (plist-get source :view) 'eventlog)
                    (push "--event-log-demo" args))
-                  ((file-readable-p codetracer-graphics-default-demo)
-                   (push codetracer-graphics-default-demo args))
                   (t
                    (push "--html-demo" args)))
                  (setq args (append (nreverse args)
@@ -1762,10 +1753,6 @@ When REFRESH is non-nil, re-probes raw terminal cell dimensions."
       (list :png-path file))
      (file
       (list :file file))
-     ((and (eq view 'tall)
-           (plist-get st :use-renderer)
-           (file-readable-p codetracer-graphics-default-demo))
-      (list :file codetracer-graphics-default-demo :view 'tall))
      (t (list :view view)))))
 
 (defun codetracer-graphics-panel-render (&optional force)
@@ -2046,11 +2033,10 @@ When FORCE is non-nil, re-render the underlying source image."
                cell-px-w cell-px-h host-command host-kind
                (sync-output codetracer-graphics-sync-output))
   "Open CodeTracer's interactive tall graphics panel for TARGET.
-TARGET may be nil (defaults to `codetracer-graphics-default-demo' if present
-or the built-in `tall' view), a view symbol/string (`tall', `visualizer',
-`eventlog'), or a file path.  Optional keys BACKEND, THEME, USE-RENDERER,
-CELL-PX-W, CELL-PX-H, HOST-COMMAND, HOST-KIND, and SYNC-OUTPUT configure
-the initial panel state."
+TARGET may be nil (the built-in `tall' view), a view symbol or string
+among `tall', `visualizer' and `eventlog', or a file path.  Optional keys
+BACKEND, THEME, USE-RENDERER, CELL-PX-W, CELL-PX-H, HOST-COMMAND,
+HOST-KIND, and SYNC-OUTPUT configure the initial panel state."
   (interactive
    (list (let ((choice (completing-read
                         "CodeTracer graphics target (blank for default): "

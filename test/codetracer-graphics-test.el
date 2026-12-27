@@ -438,5 +438,33 @@
       (when (file-exists-p mock)
         (ignore-errors (delete-file mock))))))
 
+(ert-deftest codetracer-graphics-test-renderer-lookup ()
+  "The renderer comes from the option, the environment or the variable `exec-path'."
+  :tags '(unit)
+  (let ((codetracer-graphics-renderer nil)
+        (process-environment (cons "CODETRACER_GRAPHICS_RENDERER" process-environment))
+        (asked nil))
+    (cl-letf (((symbol-function 'file-executable-p) (lambda (_file) t))
+              ((symbol-function 'executable-find)
+               (lambda (name &optional _remote) (push name asked) nil)))
+      (should-not (codetracer-graphics-find-renderer)))
+    (should (equal (nreverse asked) '("ct-md-tui" "ct-rich-render")))))
+
+(ert-deftest codetracer-graphics-test-tall-view-demo-page ()
+  "The tall view asks the renderer for its own demo page."
+  :tags '(unit)
+  (let ((ran nil))
+    ;; Every file "exists", so a page found at a fixed path would be used.
+    (cl-letf (((symbol-function 'codetracer-graphics-find-renderer)
+               (lambda () "renderer"))
+              ((symbol-function 'file-readable-p) (lambda (_file) t))
+              ((symbol-function 'call-process)
+               (lambda (&rest args) (push (nth 4 args) ran) 1)))
+      (codetracer-graphics-render-source '(:view tall) :px-width 401)
+      (codetracer-graphics-render-source
+       (codetracer-graphics--panel-source '(:view tall :use-renderer t))
+       :px-width 402))
+    (should (equal ran '("--html-demo" "--html-demo")))))
+
 (provide 'codetracer-graphics-test)
 ;;; codetracer-graphics-test.el ends here
