@@ -10,6 +10,12 @@ on:
     # which runs no CI (branching policy, "`agents` Has No CI").
     branches: [dev, stable]
 
+# `shell: bash` runs the steps with pipefail: a recipe piped into `tee` fails its
+# step when the recipe fails.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # Linux arm64 jobs run on GitHub's own ARM runners. The called workflow
   # makes the choice, with a self-hosted runner as the fallback.
