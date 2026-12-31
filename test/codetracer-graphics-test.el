@@ -288,7 +288,13 @@
          (codetracer-graphics-writer (lambda (bytes) (push bytes emitted)))
          (st (list :paint-timer nil))
          (t1 (codetracer-graphics--schedule-panel-paint st "FRAME-1" 0.05))
-         (t2 (codetracer-graphics--schedule-panel-paint st "FRAME-2" 0.02)))
+         (t2 (codetracer-graphics--schedule-panel-paint st "FRAME-2" 0.02))
+         ;; Emacs runs timers in the order they are due, so once this one has
+         ;; run, both paints would have. A fixed wait does not give that: Emacs
+         ;; looks at the time limit first, and on a busy machine returns from
+         ;; the wait without running timers that are due.
+         (both-due nil)
+         (marker (run-with-timer 0.1 nil (lambda () (setq both-due t)))))
     (unwind-protect
         (progn
           (should (timerp t1))
@@ -296,9 +302,13 @@
           (should (eq (plist-get st :paint-timer) t2))
           (should-not (memq t1 timer-list))
           (should (memq t2 timer-list))
-          (sleep-for 0.08)
+          (let ((deadline (+ (float-time) 10)))
+            (while (and (not both-due) (< (float-time) deadline))
+              (sleep-for 0.02)))
+          (should both-due)
           (should (equal emitted '("FRAME-2")))
           (should-not (plist-get st :paint-timer)))
+      (cancel-timer marker)
       (codetracer-graphics--panel-clear-timers st))))
 
 (ert-deftest codetracer-graphics-test-sync-output-framing ()
