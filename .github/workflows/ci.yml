@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    # The repository's mainline (`dev`) and its release branch. `agents` has
+    # no CI by policy: work landing there runs the same recipes locally.
+    branches: [dev, stable]
+  pull_request:
+    # Named bases: an unfiltered trigger also runs on pull requests into `agents`,
+    # which runs no CI (branching policy, "`agents` Has No CI").
+    branches: [dev, stable]
+
+# `shell: bash` runs the steps with pipefail: a recipe piped into `tee` fails its
+# step when the recipe fails.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # macOS arm64: temporary exception, runs on GitHub's hosted runner.
+  # Owner: promotions. Follow-up: the leg returns to our own runners when
+  # their capacity is back.
+  choose-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: macos-26
+      fallback: '["self-hosted","macos","arm64"]'
+
+  # Linux arm64 jobs run on GitHub's own ARM runners. The called workflow
+  # makes the choice, with a self-hosted runner as the fallback.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
+  # Every job runs a `just` recipe inside the flake's dev shell, so a failure
+  # reproduces locally with the same command. The Nix-capable legs only: the
+  # dev shell is a flake.
+  lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [choose-linux-arm64, choose-macos]
+    permissions:
+      contents: read
+    name: Lint (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - linux-arm64
+          - [self-hosted, macos, arm64]
+    # `linux-arm64` stands for the runner choose-linux-arm64 names.
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - name: just lint
+        run: |
+          mkdir -p test-logs
+          nix develop --command just lint 2>&1 | tee test-logs/lint.log
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-logs-${{ join(matrix.runner, '-') }}
+          path: test-logs/
+          retention-days: 30
+
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [choose-linux-arm64, choose-macos]
+    permissions:
+      contents: read
+    name: Test (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - linux-arm64
+          - [self-hosted, macos, arm64]
+    # `linux-arm64` stands for the runner choose-linux-arm64 names.
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - name: just test
+        run: |
+          mkdir -p test-logs
+          nix develop --command just test 2>&1 | tee test-logs/test.log
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ join(matrix.runner, '-') }}
+          path: test-logs/
+          retention-days: 30
+
+  nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [choose-linux-arm64, choose-macos]
+    permissions:
+      contents: read
+    name: Nix build (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - linux-arm64
+          - [self-hosted, macos, arm64]
+    # `linux-arm64` stands for the runner choose-linux-arm64 names.
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - name: nix build
+        run: |
+          mkdir -p test-logs
+          nix build .#default --print-build-logs 2>&1 | tee test-logs/nix-build.log
+          nix flake check --print-build-logs 2>&1 | tee -a test-logs/nix-build.log
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nix-build-logs-${{ join(matrix.runner, '-') }}
+          path: test-logs/
+          retention-days: 30
